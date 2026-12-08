@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>分批改路演练台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>机房换路 · 分批改路演练台</h1>
+  <p class="subtitle">
+    每台路由器一次同时切换两个网段的下一跳；同批设备无论先改哪台，中途任意时刻
+    都必须能到达两个网段。切换失败可暂停并按当前转发表重新规划。
+  </p>
+</header>
+
+<main>
+  <!-- ================= 录入区 ================= -->
+  <section class="card" id="input-card">
+    <h2>1. 拓扑录入 <span class="hint" id="sample-hint"></span></h2>
+    <div class="toolbar">
+      <button type="button" data-sample="six_routers" class="sample-btn">载入样例1（6台，可完成）</button>
+      <button type="button" data-sample="opposite_order" class="sample-btn">载入样例2（4台，排不通）</button>
+      <span class="spacer"></span>
+      <label>网段1：<input type="text" id="net0" size="8"></label>
+      <label>网段2：<input type="text" id="net1" size="8"></label>
+      <label>单批设备数上限：<input type="number" id="batch-limit" min="1" max="8" style="width:5em"></label>
+    </div>
+
+    <table id="router-table">
+      <thead><tr id="router-head"></tr></thead>
+      <tbody id="router-body"></tbody>
+    </table>
+
+    <div class="toolbar">
+      <button type="button" id="add-router">＋ 增加路由器（最多 8 台）</button>
+      <button type="button" id="remove-router">－ 删除末行</button>
+      <span class="spacer"></span>
+      <button type="button" id="plan-btn" class="primary">生成 / 重新规划切换方案</button>
+    </div>
+    <p class="error" id="input-error" hidden></p>
+  </section>
+
+  <!-- ================= 演练进度 ================= -->
+  <section class="card" id="drill-card" hidden>
+    <h2>2. 逐批下发演练</h2>
+    <div class="toolbar">
+      <div id="progress-text"></div>
+      <span class="spacer"></span>
+      <button type="button" id="replan-btn" hidden>按当前转发表重新规划</button>
+      <button type="button" id="reset-btn">重置演练（回到全旧转发表）</button>
+    </div>
+    <div id="paused-banner" class="banner warn" hidden>
+      本批存在设备拒绝，后续批次已暂停；已成功设备按新下一跳照常转发，可重新规划剩余设备。
+    </div>
+    <div id="done-banner" class="banner ok" hidden>全部路由器已完成切换，两个网段均可达。</div>
+    <div id="plan-area"></div>
+  </section>
+
+  <!-- ================= 可行批次与子集证据 ================= -->
+  <section class="card" id="batches-card" hidden>
+    <h2>3. 当前状态下可安全下发的批次</h2>
+    <p class="hint">每个批次都经过全部 2<sup>k</sup> 个切换子集校验（模拟同批任意下发顺序）。</p>
+    <div id="batches-area"></div>
+  </section>
+
+  <!-- ================= 当前转发表 ================= -->
+  <section class="card" id="fwd-card" hidden>
+    <h2>4. 当前转发表与连通性</h2>
+    <div id="fwd-area"></div>
+  </section>
+
+  <!-- ================= 卡点诊断 ================= -->
+  <section class="card" id="diag-card" hidden>
+    <h2>5. 排不通：卡点诊断</h2>
+    <div id="diag-area"></div>
+  </section>
+
+  <!-- ================= 操作日志 ================= -->
+  <section class="card" id="log-card">
+    <h2>操作日志</h2>
+    <ol id="log-list" class="log"></ol>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

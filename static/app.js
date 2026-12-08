@@ -4,14 +4,22 @@
 const state = {
   config: null,          // 当前录入的拓扑
   switched: {},          // rid -> true 表示已切到新下一跳
-  result: null,          // 最近一次 /api/analyze 返回
-  paused: false,         // 出现拒绝后暂停后续批次
+  result: null,          // 最近一次被采纳的 /api/analyze 返回
+  paused: false,         // 设备拒绝或重排失败后暂停后续批次
+  replanFailed: false,   // 重排失败：从当前转发表出发无完整安全批次序列
   formDirty: false,
+  analyzing: false,      // 有分析请求在途（在途期间锁定全部下发按钮）
+  epoch: 0,              // 分析代际：发起新请求/重置时递增，迟到响应按代际丢弃
+  batchSeq: 0,           // 已确认批次序号（下发记录编号）
+  records: [],           // 下发记录（批次结果 + 重置标记），分析响应不得改动
+  lastBatch: null,       // 最近一批确认结果：拒绝/重排失败时仍标明谁已切、谁仍旧
+  resetStatus: "idle",   // idle | pending | done | failed
 };
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const now = () => new Date().toLocaleTimeString("zh-CN", { hour12: false });
 
 // ---------------------------------------------------------------------------
 // 初始化
@@ -22,7 +30,7 @@ async function init() {
   $("#add-router").addEventListener("click", addRouterRow);
   $("#remove-router").addEventListener("click", removeRouterRow);
   $("#plan-btn").addEventListener("click", onPlanClick);
-  $("#replan-btn").addEventListener("click", () => submitAnalyze());
+  $("#replan-btn").addEventListener("click", () => submitAnalyze("replan"));
   $("#reset-btn").addEventListener("click", resetDrill);
   ["net0", "net1", "batch-limit"].forEach((id) =>
     $("#" + id).addEventListener("input", markDirty));
@@ -49,7 +57,13 @@ async function loadSample(key) {
   };
   state.switched = {};
   state.paused = false;
+  state.replanFailed = false;
   state.formDirty = false;
+  state.result = null;
+  state.records = [];
+  state.lastBatch = null;
+  state.batchSeq = 0;
+  state.resetStatus = "idle";
   $("#sample-hint").textContent = sample.hint;
   renderInputTable();
   log("info", `已载入${sample.label}`);
@@ -159,25 +173,34 @@ function showError(msg) {
 function clearError() { $("#input-error").hidden = true; }
 
 // ---------------------------------------------------------------------------
-// 分析请求
+// 分析请求（代际戳防慢响应竞态）
 // ---------------------------------------------------------------------------
 async function onPlanClick() {
   if (state.formDirty && Object.values(state.switched).some(Boolean)) {
     if (!confirm("拓扑已修改，将基于当前已切换设备的转发表重新分析，是否继续？")) return;
   }
-  await submitAnalyze();
+  await submitAnalyze("manual");
 }
 
-async function submitAnalyze() {
+async function submitAnalyze(reason = "analyze") {
   clearError();
   let form;
   try {
     form = readForm();
   } catch (e) {
     showError(e.message);
-    return;
+    if (reason === "reset") state.resetStatus = "failed";
+    renderResults();
+    return null;
   }
   state.config = form;
+
+  // 代际递增：此前发出的所有分析响应一律视为过期
+  const myEpoch = ++state.epoch;
+  state.analyzing = true;
+  lockBatchControls();
+  updateStatusBadges();
+
   const payload = {
     network_ids: form.network_ids,
     batch_limit: form.batch_limit,
@@ -186,28 +209,122 @@ async function submitAnalyze() {
     switched: Object.fromEntries(
       form.routers.map((r) => [r.id, Boolean(state.switched[r.id])])),
   };
-  const resp = await fetch("/api/analyze", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  const data = await resp.json();
-  if (!resp.ok) {
-    showError(data.error || "分析失败");
-    return;
+
+  let resp = null;
+  let data = null;
+  let netErr = null;
+  try {
+    resp = await fetch("/api/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    data = await resp.json();
+  } catch (e) {
+    netErr = e;
   }
+
+  if (myEpoch !== state.epoch) {
+    // 迟到响应：演练状态已更新（新批次/重置/重新规划），直接丢弃，
+    // 不得改回转发表、批次或下发记录
+    log("info", "已丢弃一份过期的分析响应（演练状态已更新）");
+    return null;
+  }
+  state.analyzing = false;
+
+  if (netErr) {
+    showError("分析请求失败：" + netErr.message);
+    if (reason === "reset") state.resetStatus = "failed";
+    log("bad", "分析请求失败；已确认进度与下发记录保持不变");
+    renderResults();
+    return null;
+  }
+  if (!resp.ok) {
+    showError((data && data.error) || "分析失败");
+    if (reason === "reset") state.resetStatus = "failed";
+    log("bad", "分析被拒绝：" + ((data && data.error) || resp.status));
+    renderResults();
+    return null;
+  }
+
   state.result = data;
   state.switched = { ...data.switched };
   state.formDirty = false;
+  if (reason === "reset") state.resetStatus = "done";
+
+  if (data.all_done) {
+    state.paused = false;
+    state.replanFailed = false;
+  } else if (data.plan && data.plan.length) {
+    if (state.replanFailed) {
+      log("ok", "重新规划成功：已从已确认进度恢复，可继续下发");
+    } else if (state.paused) {
+      log("info", "已按当前转发表重新规划剩余批次，可继续下发");
+    }
+    state.paused = false;
+    state.replanFailed = false;
+  } else if (state.lastBatch || state.paused) {
+    // 重排失败：从已确认进度出发没有任何完整安全批次序列。
+    // 暂停下发并保留进度与记录，等待值班员重试/调整拓扑/重置。
+    state.paused = true;
+    state.replanFailed = true;
+    log("bad", "重新规划失败：剩余设备无安全批次序列；下发已暂停，" +
+      "已确认进度与下发记录保留，可重试");
+  }
+
   renderInputTable();
   renderResults();
+  return data;
 }
 
 function resetDrill() {
+  // 立即使所有在途分析响应失效：回到全旧后，迟到的分析不得改回
+  // 转发表、批次或下发记录
+  state.epoch += 1;
+  state.analyzing = false;
   state.switched = {};
   state.paused = false;
-  log("info", "演练重置：全部路由器回到旧下一跳");
-  submitAnalyze();
+  state.replanFailed = false;
+  state.lastBatch = null;
+  state.result = null;
+  state.records.push({ type: "reset", time: now() });
+  state.resetStatus = "pending";
+  log("info", "演练重置：全部路由器回到旧下一跳，等待全旧基线分析…");
+  if (state.config) renderInputTable();
+  submitAnalyze("reset");   // 不等待：重置可在分析在途时发起
+  renderResults();
+}
+
+// ---------------------------------------------------------------------------
+// 下发安全闸：只放行按当前转发表判定安全的批次
+// ---------------------------------------------------------------------------
+function controlsAllowed() {
+  return !state.analyzing && !state.paused && !state.replanFailed;
+}
+
+function lockedHint() {
+  if (state.analyzing) return "分析进行中，下发操作已锁定…";
+  if (state.replanFailed) return "重排失败，下发已暂停：请重试重新规划或调整拓扑";
+  return "已暂停：等待按当前转发表重新规划";
+}
+
+function isBatchCurrentlySafe(routers) {
+  const r = state.result;
+  if (!r || r.all_done || !routers.length) return false;
+  // 已切设备不得重复下发
+  if (routers.some((rid) => state.switched[rid])) return false;
+  const key = (arr) => JSON.stringify(arr.slice().sort());
+  const want = key(routers);
+  // 推荐方案首批
+  if (Array.isArray(r.plan) && r.plan.length && key(r.plan[0]) === want) return true;
+  // 候选区安全批次
+  return (r.feasible_batches || []).some((b) => b.feasible && key(b.routers) === want);
+}
+
+function lockBatchControls() {
+  document.querySelectorAll("[data-action='execute']").forEach((btn) => {
+    btn.disabled = true;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -215,21 +332,104 @@ function resetDrill() {
 // ---------------------------------------------------------------------------
 function renderResults() {
   const r = state.result;
-  $("#drill-card").hidden = false;
-  $("#fwd-card").hidden = false;
+  const showDrill = Boolean(r) || state.analyzing || state.records.length > 0;
+  $("#drill-card").hidden = !showDrill;
+  updateStatusBadges();
 
+  const total = r ? r.router_ids.length : (state.config ? state.config.routers.length : 0);
   const doneCount = Object.values(state.switched).filter(Boolean).length;
-  $("#progress-text").innerHTML =
-    `已切换 <b>${doneCount}</b> / ${r.router_ids.length} 台` +
+  $("#progress-text").innerHTML = `已切换 <b>${doneCount}</b> / ${total} 台` +
     (state.paused ? '　<span class="path-bad">（已暂停：等待重新规划）</span>' : "");
-  $("#paused-banner").hidden = !state.paused;
-  $("#done-banner").hidden = !r.all_done;
-  $("#replan-btn").hidden = r.all_done || !state.paused;
 
+  // 设备拒绝：标明本批谁已切、谁仍旧
+  const lb = state.lastBatch;
+  const denied = lb ? lb.routers.filter((o) => !o.ok).map((o) => o.rid) : [];
+  const okDevs = lb ? lb.routers.filter((o) => o.ok).map((o) => o.rid) : [];
+  const pausedBanner = $("#paused-banner");
+  if (state.paused && lb && denied.length) {
+    pausedBanner.innerHTML =
+      `本批存在设备拒绝：<b>${esc(okDevs.join("、") || "无")}</b> 已切新；` +
+      `<b class="path-bad">${esc(denied.join("、"))}</b> 拒绝，仍按旧下一跳转发。` +
+      "后续批次已暂停，按当前转发表重新规划后可继续。";
+    pausedBanner.hidden = false;
+  } else {
+    pausedBanner.hidden = true;
+  }
+
+  // 重排失败：提示 + 暂停 + 可从已确认进度重试
+  const failBanner = $("#replan-failed-banner");
+  if (state.replanFailed && lb) {
+    failBanner.innerHTML = "<b>重新规划失败：</b>从当前转发表（已确认进度）出发，" +
+      "剩余设备没有任何安全的批次序列。下发已暂停；已确认进度与下发记录均已保留，" +
+      "可点右侧“重试重新规划”，或调整拓扑后重新生成方案，亦可重置演练。";
+    failBanner.hidden = false;
+  } else {
+    failBanner.hidden = true;
+  }
+
+  const allDone = Boolean(r && r.all_done);
+  $("#done-banner").hidden = !allDone;
+  const replanBtn = $("#replan-btn");
+  replanBtn.hidden = allDone || !(state.paused || state.replanFailed);
+  replanBtn.textContent = state.replanFailed
+    ? "重试重新规划（从已确认进度）" : "按当前转发表重新规划";
+
+  renderLastBatch();
+  renderRecords();
+
+  if (!r) {
+    $("#plan-area").innerHTML = state.analyzing
+      ? '<p class="hint">分析中，等待最新规划结果…</p>' : "";
+    $("#batches-card").hidden = true;
+    $("#fwd-card").hidden = true;
+    $("#diag-card").hidden = true;
+    return;
+  }
+  $("#fwd-card").hidden = false;
   renderPlan(r);
   renderFeasibleBatches(r);
   renderForwarding(r);
   renderDiagnosis(r);
+}
+
+function renderLastBatch() {
+  const area = $("#last-batch-area");
+  const lb = state.lastBatch;
+  if (!lb) { area.innerHTML = ""; return; }
+  const chips = lb.routers.map((o) =>
+    `<span class="device-chip ${o.ok ? "chip-new" : "chip-deny"}">` +
+    `${esc(o.rid)} ${o.ok ? "已切新" : "拒绝·仍旧"}</span>`).join(" ");
+  area.innerHTML = `<div class="last-batch">` +
+    `<b>本批确认结果（第 ${lb.seq} 批，${esc(lb.time)}）：</b>${chips}</div>`;
+}
+
+function renderRecords() {
+  const area = $("#records-area");
+  if (!state.records.length) { area.innerHTML = ""; return; }
+  const items = state.records.map((rec) => {
+    if (rec.type === "reset") {
+      return `<li class="rec-reset">[${esc(rec.time)}] —— 演练重置：回到全旧转发表 ——</li>`;
+    }
+    const chips = rec.routers.map((o) =>
+      `<span class="device-chip ${o.ok ? "chip-new" : "chip-deny"}">` +
+      `${esc(o.rid)} ${o.ok ? "已切新" : "拒绝·仍旧"}</span>`).join(" ");
+    return `<li>[${esc(rec.time)}] 第 ${rec.seq} 批下发确认：${chips}</li>`;
+  }).join("");
+  area.innerHTML = `<h3>下发记录</h3><ol class="records">${items}</ol>`;
+}
+
+function updateStatusBadges() {
+  $("#analyze-status").hidden = !state.analyzing;
+  const rs = $("#reset-status");
+  const text = {
+    pending: "重置中：等待全旧基线分析…",
+    done: "✔ 已回到全旧转发表（重置完成）",
+    failed: "✘ 重置后分析失败，请检查录入后重试",
+  }[state.resetStatus];
+  rs.hidden = !text;
+  rs.textContent = text || "";
+  rs.className = "badge" + (state.resetStatus === "done" ? " badge-ok"
+    : state.resetStatus === "failed" ? " badge-bad" : "");
 }
 
 function renderPlan(r) {
@@ -246,10 +446,16 @@ function renderPlan(r) {
       `<span class="device-chip ${state.switched[rid] ? "chip-new" : "chip-old"}">${esc(rid)}</span>`
     ).join(" ");
     const isFirst = i === 0;
+    let body;
+    if (isFirst) {
+      body = controlsAllowed() ? batchControls(batch, "plan")
+        : `<p class="hint">${lockedHint()}</p>`;
+    } else {
+      body = `<p class="hint">${state.paused ? "原计划已暂停，待本批复核通过后再继续" : "等待上一批完成"}</p>`;
+    }
     return `<div class="plan-batch ${isFirst ? "active" : ""}">
       <div class="batch-title">第 ${i + 1} 批（${batch.length} 台）：${chips}</div>
-      ${isFirst ? batchControls(batch, "plan") :
-        `<p class="hint">${state.paused ? "原计划已暂停，待本批复核通过后再继续" : "等待上一批完成"}</p>`}
+      ${body}
     </div>`;
   }).join("");
   area.querySelectorAll("[data-action='execute']").forEach((btn) =>
@@ -280,7 +486,10 @@ function batchCardHtml(batch, bi) {
       批次：${batch.routers.map(esc).join("、")}
       （${batch.routers.length} 台，校验 ${batch.checks.length} 个切换子集）
     </div>`;
-  const ctrl = batch.feasible ? batchControls(batch.routers, "feasible-" + bi) : "";
+  const ctrl = batch.feasible
+    ? (controlsAllowed() ? batchControls(batch.routers, "feasible-" + bi)
+      : `<p class="hint">${lockedHint()}</p>`)
+    : "";
   const failChecks = batch.checks.filter((c) => !c.ok);
   const evidence = `<details><summary>查看子集校验明细（${failChecks.length} 个失败子集）</summary>
     <table class="subset-table"><thead><tr><th>已切子集</th><th>结果</th><th>失败转发路径</th></tr></thead><tbody>
@@ -308,32 +517,49 @@ function batchControls(routers, source) {
 }
 
 async function executeBatch(source) {
+  // 过期防护一：分析在途期间（慢响应），旧批次一律不得重复下发
+  if (state.analyzing) {
+    log("bad", "分析进行中，本次下发已拒绝（防止慢响应期间重复点击旧批次）");
+    return;
+  }
+  // 过期防护二：暂停期间（设备拒绝待重排 / 重排失败）禁止下发
+  if (state.paused || state.replanFailed) {
+    log("bad", "下发已暂停：请先按当前转发表重新规划");
+    return;
+  }
   const btn = document.querySelector(`[data-source="${CSS.escape(source)}"][data-action="execute"]`);
+  if (!btn) return;
   const routers = JSON.parse(btn.dataset.routers);
-  const okDevices = [];
-  const deniedDevices = [];
-  routers.forEach((rid) => {
-    const val = document.querySelector(
-      `input[name="res-${source}-${rid}"]:checked`).value;
-    if (val === "ok") okDevices.push(rid);
-    else deniedDevices.push(rid);
+  // 过期防护三：只放行按当前转发表判定安全的批次；
+  // 过期批次拒绝下发，已确认进度与下发记录保持不变
+  if (!isBatchCurrentlySafe(routers)) {
+    log("bad", `批次 [${routers.join("、")}] 已过期：与当前转发表不匹配或不再安全，` +
+      "已拒绝下发；已确认进度与下发记录保持不变");
+    return;
+  }
+
+  const outcomes = routers.map((rid) => {
+    const radio = document.querySelector(`input[name="res-${source}-${rid}"]:checked`);
+    return { rid, ok: !radio || radio.value === "ok" };
   });
+  const okDevices = outcomes.filter((o) => o.ok).map((o) => o.rid);
+  const denied = outcomes.filter((o) => !o.ok).map((o) => o.rid);
 
   okDevices.forEach((rid) => { state.switched[rid] = true; });
-  if (deniedDevices.length) {
+  state.batchSeq += 1;
+  const record = { type: "batch", seq: state.batchSeq, time: now(), routers: outcomes };
+  state.records.push(record);
+  state.lastBatch = record;
+  state.resetStatus = "idle";
+
+  if (denied.length) {
     state.paused = true;
-    log("bad", `批次 [${routers.join("、")}] 下发：成功 ${okDevices.join("、") || "无"}；` +
-      `拒绝 ${deniedDevices.join("、")}，后续批次暂停`);
+    log("bad", `第 ${record.seq} 批 [${routers.join("、")}]：成功 ${okDevices.join("、") || "无"}；` +
+      `拒绝 ${denied.join("、")}（仍按旧下一跳转发），后续批次暂停，按当前转发表重新规划…`);
   } else {
-    state.paused = false;  // 重排后整批复核通过，演练继续
-    log("ok", `批次 [${routers.join("、")}] 全部下发成功，按新下一跳转发`);
+    log("ok", `第 ${record.seq} 批 [${routers.join("、")}] 全部下发成功，按新下一跳转发`);
   }
-  await submitAnalyze();
-  if (state.result && state.result.diagnosis && deniedDevices.length) {
-    log("bad", "重新规划失败：剩余设备无安全批次，详见卡点诊断");
-  } else if (deniedDevices.length) {
-    log("info", "已按当前转发表重新规划剩余设备的切换批次");
-  }
+  await submitAnalyze("replan");
 }
 
 // ---------------------------------------------------------------------------
@@ -408,8 +634,7 @@ function failureList(failures) {
 function log(level, msg) {
   const li = document.createElement("li");
   li.className = level;
-  const time = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-  li.textContent = `[${time}] ${msg}`;
+  li.textContent = `[${now()}] ${msg}`;
   $("#log-list").prepend(li);
 }
 

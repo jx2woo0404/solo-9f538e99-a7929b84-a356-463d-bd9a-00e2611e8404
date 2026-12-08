@@ -47,6 +47,8 @@
     <h2>2. 逐批下发演练</h2>
     <div class="toolbar">
       <div id="progress-text"></div>
+      <span id="analyze-status" class="badge" hidden>分析中…</span>
+      <span id="reset-status" class="badge" hidden></span>
       <span class="spacer"></span>
       <button type="button" id="replan-btn" hidden>按当前转发表重新规划</button>
       <button type="button" id="reset-btn">重置演练（回到全旧转发表）</button>
@@ -54,8 +56,11 @@
     <div id="paused-banner" class="banner warn" hidden>
       本批存在设备拒绝，后续批次已暂停；已成功设备按新下一跳照常转发，可重新规划剩余设备。
     </div>
+    <div id="replan-failed-banner" class="banner bad" hidden></div>
     <div id="done-banner" class="banner ok" hidden>全部路由器已完成切换，两个网段均可达。</div>
+    <div id="last-batch-area"></div>
     <div id="plan-area"></div>
+    <div id="records-area"></div>
   </section>
 
   <!-- ================= 可行批次与子集证据 ================= -->

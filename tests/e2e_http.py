@@ -91,6 +91,28 @@ def main():
     check("诊断给出具体环路路径",
           all("->" in f["path_text"] for s in diag["singletons"] for f in s["failures"]))
 
+    print("\n[场景5] 重排失败：已确认进度保留，当前转发表仍通并给出诊断")
+    # X 已切后，Y/Z 互相牵制：Z 可切但切完 Y 必成环 → 无完整批次序列
+    deadend = {
+        "network_ids": ["NET-A"],
+        "batch_limit": 2,
+        "routers": [
+            {"id": "X", "hops": {"NET-A": ["Y", "DIRECT"]}},
+            {"id": "Y", "hops": {"NET-A": ["DIRECT", "Z"]}},
+            {"id": "Z", "hops": {"NET-A": ["Y", "Y"]}},
+        ],
+    }
+    status, r4 = call("POST", "/api/analyze", {**deadend, "switched": {"X": True}})
+    check("已确认的 X 保持已切状态", r4["switched"]["X"] is True)
+    check("当前转发表仍全网可达", r4["current_state"]["ok"])
+    check("重排无完整方案", r4["plan"] is None)
+    check("给出卡点诊断且逐台试切有失败",
+          r4["diagnosis"] is not None
+          and any(not s["ok"] for s in r4["diagnosis"]["singletons"]))
+    singles = [b for b in r4["feasible_batches"] if len(b["routers"]) == 1]
+    check("候选区仍按当前转发表判定安全批次（唯一安全单台为 Z）",
+          [b["routers"] for b in singles if b["feasible"]] == [["Z"]])
+
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     sys.exit(1 if FAIL else 0)
 

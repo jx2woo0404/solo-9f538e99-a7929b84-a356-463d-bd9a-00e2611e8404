@@ -140,6 +140,35 @@ class TestPlanning(unittest.TestCase):
         self.assertEqual(result["plan"], [])
         self.assertTrue(result["current_state"]["ok"])
 
+    def test_replan_failure_state_keeps_progress_and_diagnoses(self):
+        # 可达但无解的中间状态：X 已切（当前转发表仍通），剩余 Y/Z 互相牵制，
+        # Z 可切但切完 Y 必成环 —— 重排失败时必须保留进度并给出诊断。
+        payload = {
+            "network_ids": ["NET-A"],
+            "batch_limit": 2,
+            "routers": [
+                {"id": "X", "hops": {"NET-A": ["Y", "DIRECT"]}},
+                {"id": "Y", "hops": {"NET-A": ["DIRECT", "Z"]}},
+                {"id": "Z", "hops": {"NET-A": ["Y", "Y"]}},
+            ],
+            "switched": {"X": True},
+        }
+        result = analyze(payload)
+        self.assertTrue(result["switched"]["X"])          # 已确认进度保留
+        self.assertTrue(result["current_state"]["ok"])    # 当前转发表仍全网可达
+        self.assertIsNone(result["plan"])                 # 重排失败：无完整批次序列
+        diag = result["diagnosis"]
+        self.assertIsNotNone(diag)
+        singles = {s["router"]: s["ok"] for s in diag["singletons"]}
+        self.assertFalse(singles["Y"])   # Y 一切即与 Z 成环
+        self.assertTrue(singles["Z"])    # Z 单切可达，但之后 Y 卡死
+        # 候选区仍按当前转发表判定：唯一安全单台批次是 Z
+        feasible_singles = [b["routers"] for b in result["feasible_batches"]
+                            if b["feasible"] and len(b["routers"]) == 1]
+        self.assertEqual(feasible_singles, [["Z"]])
+        # 全新配置本身不通（Y<->Z 互指），诊断基线应能指出
+        self.assertFalse(diag["endpoints"][1]["ok"])
+
 
 class TestValidation(unittest.TestCase):
     def test_unknown_next_hop_rejected(self):
